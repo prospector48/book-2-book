@@ -22,10 +22,15 @@ const newPassword = z
   .regex(/[A-Za-z]/, 'password must contain at least one letter')
   .regex(/[0-9]/, 'password must contain at least one number');
 
-const phone = z
-  .string()
-  .trim()
-  .regex(/^\+?[0-9 ()-]{6,20}$/, 'phone must be 6-20 characters: digits, spaces, +, -, ( )');
+// A blank phone box sends ""; treat that as "not provided".
+const phone = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+  z
+    .string()
+    .trim()
+    .regex(/^\+?[0-9 ()-]{6,20}$/, 'Phone must be 6-20 characters: digits, spaces, +, -, ( )')
+    .optional()
+);
 
 const latitude = z.coerce.number({ invalid_type_error: 'latitude must be a number' }).min(-90, 'latitude must be between -90 and 90').max(90, 'latitude must be between -90 and 90');
 const longitude = z.coerce.number({ invalid_type_error: 'longitude must be a number' }).min(-180, 'longitude must be between -180 and 180').max(180, 'longitude must be between -180 and 180');

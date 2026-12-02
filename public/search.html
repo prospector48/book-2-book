@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BookLoop - Search nearby books</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    h1 { font-size: 1.5rem; }
+    fieldset { border: 1px solid #d1d5db; border-radius: 8px; margin-bottom: 1rem; padding: 1rem; }
+    label { display: block; margin: .5rem 0 .2rem; font-size: .9rem; }
+    input { padding: .45rem; width: 100%; box-sizing: border-box; border: 1px solid #9ca3af; border-radius: 6px; }
+    button { margin-top: .75rem; padding: .5rem 1rem; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+    .row { display: flex; gap: .75rem; } .row > div { flex: 1; }
+    .msg { margin: .5rem 0; font-size: .9rem; } .err { color: #b91c1c; } .ok { color: #047857; }
+    .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: .75rem 1rem; margin-bottom: .6rem; }
+    .card h3 { margin: 0 0 .2rem; font-size: 1rem; } .meta { color: #6b7280; font-size: .85rem; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>BookLoop: search nearby books</h1>
+
+  <fieldset id="loginBox">
+    <legend>1. Log in</legend>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="username" />
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" />
+    <button id="loginBtn" type="button">Log in</button>
+    <div id="loginMsg" class="msg"></div>
+  </fieldset>
+
+  <fieldset id="searchBox" class="hidden">
+    <legend>2. Search</legend>
+    <label for="q">Title or author</label>
+    <input id="q" placeholder="e.g. Harry Potter" />
+    <div class="row">
+      <div><label for="radius">Radius (km)</label><input id="radius" type="number" min="1" max="500" value="25" /></div>
+    </div>
+    <button id="searchBtn" type="button">Search near my saved location</button>
+    <button id="gpsBtn" type="button">Search near my current location</button>
+    <div id="searchMsg" class="msg"></div>
+  </fieldset>
+
+  <div id="results"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let token = null;
+
+    // One helper for every API call: adds the token and turns errors into readable text.
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      });
+      const body = res.status === 204 ? null : await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const e = body && body.error ? body.error : { message: 'Request failed (' + res.status + ')' };
+        const details = e.details ? ' ' + e.details.map((d) => d.field + ': ' + d.message).join('; ') : '';
+        throw new Error(e.message + details);
+      }
+      return body;
+    }
+
+    function say(el, text, isError) {
+      el.textContent = text;
+      el.className = 'msg ' + (isError ? 'err' : 'ok');
+    }
+
+    $('loginBtn').onclick = async () => {
+      try {
+        const data = await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: $('email').value, password: $('password').value }),
+        });
+        token = data.token;
+        say($('loginMsg'), 'Logged in as ' + data.user.full_name, false);
+        $('searchBox').classList.remove('hidden');
+      } catch (err) { say($('loginMsg'), err.message, true); }
+    };
+
+    async function search(lat, lng) {
+      const params = new URLSearchParams({ q: $('q').value, radius_km: $('radius').value });
+      if (lat !== undefined) { params.set('lat', lat); params.set('lng', lng); }
+      try {
+        const data = await api('/api/books/nearby?' + params.toString());
+        say($('searchMsg'), data.count + ' result(s) within ' + data.radius_km + ' km', false);
+        render(data.results);
+      } catch (err) { say($('searchMsg'), err.message, true); $('results').replaceChildren(); }
+    }
+
+    // Uses textContent (not innerHTML) so book titles can never inject HTML/scripts.
+    function render(items) {
+      $('results').replaceChildren(...items.map((b) => {
+        const card = document.createElement('div'); card.className = 'card';
+        const h = document.createElement('h3'); h.textContent = b.title;
+        const m = document.createElement('div'); m.className = 'meta';
+        m.textContent = b.author + ' · ' + b.condition + ' · ' + b.owner_name + ' · ' + b.distance_km + ' km away';
+        card.append(h, m);
+        return card;
+      }));
+    }
+
+    $('searchBtn').onclick = () => search();
+    $('gpsBtn').onclick = () => {
+      if (!navigator.geolocation) return say($('searchMsg'), 'Your browser does not support location', true);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => search(pos.coords.latitude, pos.coords.longitude),
+        () => say($('searchMsg'), 'Location permission was denied', true)
+      );
+    };
+  </script>
+</body>
+</html>

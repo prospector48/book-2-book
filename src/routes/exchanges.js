@@ -1,136 +1,222 @@
-const router = require('express').Router();
-const db = require('../db');
-const S = require('../schemas');
-const validate = require('../middleware/validate');
-const { requireAuth } = require('../middleware/auth');
-const { HttpError } = require('../middleware/errors');
+const express = require('express');
+const { query, withTransaction } = require('../db');
+const { authenticate } = require('../middleware/auth');
+const { validate, idParams, uuid, z } = require('../middleware/validate');
+const { asyncHandler, badRequest, forbidden, notFound, conflict } = require('../utils/errors');
 
-router.use(requireAuth);
+const router = express.Router();
+router.use(authenticate);
 
-const SELECT_EXCHANGE = `
+const STATUSES = ['PENDING', 'ACCEPTED', 'REJECTED', 'COMPLETED'];
+
+const createBody = z.object({
+  requested_listing_id: uuid('requested_listing_id'), // the book you want (someone else's OFFER)
+  offered_listing_id: uuid('offered_listing_id'), //   the book you give (your own OFFER)
+});
+
+const statusBody = z.object({
+  status: z.enum(['ACCEPTED', 'REJECTED', 'COMPLETED'], {
+    errorMap: () => ({ message: 'status must be ACCEPTED, REJECTED or COMPLETED' }),
+  }),
+});
+
+const listQuery = z.object({
+  direction: z.enum(['incoming', 'outgoing', 'all']).default('all'),
+  status: z.enum(STATUSES).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+const EXCHANGE_SELECT = `
   SELECT e.id, e.status, e.created_at,
-         e.requester_id, ru.full_name AS requester_name,
-         e.receiver_id,  vu.full_name AS receiver_name,
+         e.requester_id, ru.full_name AS requester_name, ru.phone AS requester_phone,
+         e.receiver_id,  vu.full_name AS receiver_name,  vu.phone AS receiver_phone,
          e.requested_listing_id, rb.title AS requested_title, rb.author AS requested_author,
-         e.offered_listing_id,   ob.title AS offered_title,   ob.author AS offered_author,
-         CASE WHEN e.status IN ('ACCEPTED','COMPLETED') THEN ru.phone END AS requester_phone,
-         CASE WHEN e.status IN ('ACCEPTED','COMPLETED') THEN vu.phone END AS receiver_phone
+         e.offered_listing_id,   ob.title AS offered_title,   ob.author AS offered_author
   FROM public.exchange e
   JOIN public."user" ru ON ru.id = e.requester_id
   JOIN public."user" vu ON vu.id = e.receiver_id
-  JOIN public.listing rl ON rl.id = e.requested_listing_id JOIN public.book rb ON rb.id = rl.book_id
-  JOIN public.listing ol ON ol.id = e.offered_listing_id   JOIN public.book ob ON ob.id = ol.book_id`;
+  JOIN public.listing rl ON rl.id = e.requested_listing_id
+  JOIN public.book rb    ON rb.id = rl.book_id
+  JOIN public.listing ol ON ol.id = e.offered_listing_id
+  JOIN public.book ob    ON ob.id = ol.book_id`;
 
-// POST /api/exchanges  - ask to swap: "I want requested listing, I give offered listing"
-router.post('/', validate(S.createExchange), async (req, res) => {
-  const { requested_listing_id, offered_listing_id } = req.valid.body;
+// Turns a DB row into the JSON the "my swap requests" page needs.
+// The other person's phone number is shown only after the swap is accepted.
+function shape(row, viewer) {
+  const isRequester = row.requester_id === viewer.id;
+  const isReceiver = row.receiver_id === viewer.id;
+  const revealed = row.status === 'ACCEPTED' || row.status === 'COMPLETED';
+  const other = isRequester
+    ? { id: row.receiver_id, full_name: row.receiver_name, phone: row.receiver_phone }
+    : { id: row.requester_id, full_name: row.requester_name, phone: row.requester_phone };
 
-  const { rows } = await db.query(
-    'SELECT id, user_id, listing_type, is_available FROM public.listing WHERE id = ANY($1::uuid[])',
-    [[requested_listing_id, offered_listing_id]]
-  );
-  const requested = rows.find((r) => r.id === requested_listing_id);
-  const offered = rows.find((r) => r.id === offered_listing_id);
+  return {
+    id: row.id,
+    status: row.status,
+    created_at: row.created_at,
+    direction: isRequester ? 'outgoing' : isReceiver ? 'incoming' : null,
+    requested_book: { listing_id: row.requested_listing_id, title: row.requested_title, author: row.requested_author },
+    offered_book: { listing_id: row.offered_listing_id, title: row.offered_title, author: row.offered_author },
+    requester: { id: row.requester_id, full_name: row.requester_name },
+    receiver: { id: row.receiver_id, full_name: row.receiver_name },
+    other_user: isRequester || isReceiver ? { id: other.id, full_name: other.full_name, phone: revealed ? other.phone : null } : null,
+  };
+}
 
-  if (!requested) throw new HttpError(404, 'REQUESTED_NOT_FOUND', 'The listing you want does not exist.');
-  if (!offered) throw new HttpError(404, 'OFFERED_NOT_FOUND', 'The listing you are offering does not exist.');
-  if (requested.listing_type !== 'OFFER' || !requested.is_available)
-    throw new HttpError(409, 'NOT_AVAILABLE', 'That book is not available for swapping.');
-  if (requested.user_id === req.user.id)
-    throw new HttpError(400, 'OWN_LISTING', 'You cannot request your own book.');
-  if (offered.user_id !== req.user.id)
-    throw new HttpError(403, 'NOT_YOUR_LISTING', 'The book you offer must be one of your own listings.');
-  if (offered.listing_type !== 'OFFER' || !offered.is_available)
-    throw new HttpError(409, 'OFFERED_NOT_AVAILABLE', 'The book you offer is not marked as available.');
+// POST /api/exchanges   (ask someone to swap)
+router.post(
+  '/',
+  validate({ body: createBody }),
+  asyncHandler(async (req, res) => {
+    const { requested_listing_id, offered_listing_id } = req.body;
+    if (requested_listing_id === offered_listing_id) throw badRequest('You must offer a different listing than the one you request');
 
-  const dup = await db.query(
-    `SELECT 1 FROM public.exchange
-     WHERE requester_id=$1 AND requested_listing_id=$2 AND offered_listing_id=$3 AND status='PENDING'`,
-    [req.user.id, requested_listing_id, offered_listing_id]
-  );
-  if (dup.rowCount) throw new HttpError(409, 'DUPLICATE_REQUEST', 'You already sent this exact request.');
+    const id = await withTransaction(async (client) => {
+      const { rows } = await client.query(
+        'SELECT id, user_id, listing_type, is_available FROM public.listing WHERE id = ANY($1::uuid[]) FOR UPDATE',
+        [[requested_listing_id, offered_listing_id]]
+      );
+      const wanted = rows.find((r) => r.id === requested_listing_id);
+      const mine = rows.find((r) => r.id === offered_listing_id);
 
-  const ins = await db.query(
-    `INSERT INTO public.exchange (requester_id, receiver_id, requested_listing_id, offered_listing_id)
-     VALUES ($1,$2,$3,$4) RETURNING id`,
-    [req.user.id, requested.user_id, requested_listing_id, offered_listing_id]
-  );
-  const full = await db.query(`${SELECT_EXCHANGE} WHERE e.id = $1`, [ins.rows[0].id]);
-  res.status(201).json({ exchange: full.rows[0] });
-});
+      if (!wanted) throw notFound('The book you want to request was not found');
+      if (!mine) throw notFound('The book you are offering was not found');
+      if (wanted.listing_type !== 'OFFER') throw badRequest('You can only request a listing of type OFFER');
+      if (!wanted.is_available) throw conflict('That book is no longer available');
+      if (wanted.user_id === req.user.id) throw badRequest('You cannot request your own book');
+      if (mine.user_id !== req.user.id) throw forbidden('You can only offer a book from your own listings');
+      if (mine.listing_type !== 'OFFER') throw badRequest('The book you offer must be a listing of type OFFER');
+      if (!mine.is_available) throw conflict('The book you are offering is not marked as available');
 
-// GET /api/exchanges?box=incoming|outgoing|all&status=PENDING   - "my swap requests"
-router.get('/', validate(S.listExchanges, 'query'), async (req, res) => {
-  const { box, status } = req.valid.query;
-  const where = {
-    incoming: 'e.receiver_id = $1',
-    outgoing: 'e.requester_id = $1',
-    all: '(e.receiver_id = $1 OR e.requester_id = $1)',
-  }[box];
-  const params = [req.user.id];
-  let sql = `${SELECT_EXCHANGE} WHERE ${where}`;
-  if (status) {
-    params.push(status);
-    sql += ' AND e.status = $2';
-  }
-  const { rows } = await db.query(`${sql} ORDER BY e.created_at DESC LIMIT 100`, params);
-  res.json({ count: rows.length, exchanges: rows });
-});
+      const dup = await client.query(
+        `SELECT 1 FROM public.exchange
+         WHERE status = 'PENDING' AND requested_listing_id = $1 AND offered_listing_id = $2`,
+        [requested_listing_id, offered_listing_id]
+      );
+      if (dup.rowCount) throw conflict('You already have a pending request for this swap');
 
-// GET /api/exchanges/:id  (participants only)
-router.get('/:id', validate(S.idParam, 'params'), async (req, res) => {
-  const { rows } = await db.query(
-    `${SELECT_EXCHANGE} WHERE e.id = $1 AND (e.requester_id = $2 OR e.receiver_id = $2)`,
-    [req.valid.params.id, req.user.id]
-  );
-  if (!rows[0]) throw new HttpError(404, 'EXCHANGE_NOT_FOUND', 'Swap request not found.');
-  res.json({ exchange: rows[0] });
-});
+      const ins = await client.query(
+        `INSERT INTO public.exchange (requester_id, receiver_id, requested_listing_id, offered_listing_id)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [req.user.id, wanted.user_id, requested_listing_id, offered_listing_id]
+      );
+      return ins.rows[0].id;
+    });
+
+    const { rows } = await query(`${EXCHANGE_SELECT} WHERE e.id = $1`, [id]);
+    res.status(201).json({ exchange: shape(rows[0], req.user) });
+  })
+);
+
+// GET /api/exchanges?direction=incoming|outgoing|all&status=PENDING   ("my swap requests" page)
+router.get(
+  '/',
+  validate({ query: listQuery }),
+  asyncHandler(async (req, res) => {
+    const { direction, status, limit, offset } = req.validatedQuery;
+    const params = [req.user.id];
+    const where = [];
+
+    if (direction === 'incoming') where.push('e.receiver_id = $1');
+    else if (direction === 'outgoing') where.push('e.requester_id = $1');
+    else where.push('(e.requester_id = $1 OR e.receiver_id = $1)');
+
+    if (status) {
+      params.push(status);
+      where.push(`e.status = $${params.length}`);
+    }
+    params.push(limit, offset);
+
+    const { rows } = await query(
+      `${EXCHANGE_SELECT} WHERE ${where.join(' AND ')}
+       ORDER BY e.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    res.json({ count: rows.length, limit, offset, exchanges: rows.map((r) => shape(r, req.user)) });
+  })
+);
+
+// GET /api/exchanges/:id   (only the two people involved, or an ADMIN)
+router.get(
+  '/:id',
+  validate({ params: idParams }),
+  asyncHandler(async (req, res) => {
+    const { rows } = await query(`${EXCHANGE_SELECT} WHERE e.id = $1`, [req.params.id]);
+    const row = rows[0];
+    if (!row) throw notFound('Swap request not found');
+    const involved = row.requester_id === req.user.id || row.receiver_id === req.user.id;
+    if (!involved && req.user.role !== 'ADMIN') throw forbidden('This swap request is not yours');
+    res.json({ exchange: shape(row, req.user) });
+  })
+);
 
 // PATCH /api/exchanges/:id/status
-//   PENDING  -> ACCEPTED | REJECTED   (receiver only)
-//   ACCEPTED -> COMPLETED             (either participant)
-router.patch('/:id/status', validate(S.idParam, 'params'), validate(S.setExchangeStatus), async (req, res) => {
-  const { id } = req.valid.params;
-  const { status: next } = req.valid.body;
+//   receiver:           PENDING  -> ACCEPTED | REJECTED
+//   requester/receiver: ACCEPTED -> COMPLETED  (both books are then marked unavailable)
+router.patch(
+  '/:id/status',
+  validate({ params: idParams, body: statusBody }),
+  asyncHandler(async (req, res) => {
+    const { status: next } = req.body;
 
-  await db.tx(async (c) => {
-    const { rows } = await c.query('SELECT * FROM public.exchange WHERE id = $1 FOR UPDATE', [id]);
+    await withTransaction(async (client) => {
+      const found = await client.query('SELECT * FROM public.exchange WHERE id = $1 FOR UPDATE', [req.params.id]);
+      const ex = found.rows[0];
+      if (!ex) throw notFound('Swap request not found');
+
+      const isRequester = ex.requester_id === req.user.id;
+      const isReceiver = ex.receiver_id === req.user.id;
+      if (!isRequester && !isReceiver) throw forbidden('This swap request is not yours');
+
+      if (next === 'ACCEPTED' || next === 'REJECTED') {
+        if (!isReceiver) throw forbidden('Only the owner of the requested book can accept or reject');
+        if (ex.status !== 'PENDING') throw conflict(`This request is already ${ex.status}`);
+      } else {
+        if (ex.status !== 'ACCEPTED') throw conflict('Only an ACCEPTED swap can be completed');
+      }
+
+      const listingIds = [ex.requested_listing_id, ex.offered_listing_id];
+
+      if (next === 'ACCEPTED') {
+        const l = await client.query('SELECT is_available FROM public.listing WHERE id = ANY($1::uuid[]) FOR UPDATE', [listingIds]);
+        if (l.rows.length !== 2 || l.rows.some((r) => !r.is_available)) {
+          throw conflict('One of the books is no longer available, so this swap cannot be accepted');
+        }
+      }
+
+      await client.query('UPDATE public.exchange SET status = $1 WHERE id = $2', [next, ex.id]);
+
+      if (next === 'COMPLETED') {
+        await client.query('UPDATE public.listing SET is_available = FALSE WHERE id = ANY($1::uuid[])', [listingIds]);
+        // Other open requests for these two books can no longer be fulfilled.
+        await client.query(
+          `UPDATE public.exchange SET status = 'REJECTED'
+           WHERE status = 'PENDING' AND id <> $1
+             AND (requested_listing_id = ANY($2::uuid[]) OR offered_listing_id = ANY($2::uuid[]))`,
+          [ex.id, listingIds]
+        );
+      }
+    });
+
+    const { rows } = await query(`${EXCHANGE_SELECT} WHERE e.id = $1`, [req.params.id]);
+    res.json({ exchange: shape(rows[0], req.user) });
+  })
+);
+
+// DELETE /api/exchanges/:id   (requester cancels their own PENDING request)
+router.delete(
+  '/:id',
+  validate({ params: idParams }),
+  asyncHandler(async (req, res) => {
+    const { rows } = await query('SELECT requester_id, status FROM public.exchange WHERE id = $1', [req.params.id]);
     const ex = rows[0];
-    const isParticipant = ex && (ex.requester_id === req.user.id || ex.receiver_id === req.user.id);
-    if (!isParticipant) throw new HttpError(404, 'EXCHANGE_NOT_FOUND', 'Swap request not found.');
-
-    if (next === 'COMPLETED') {
-      if (ex.status !== 'ACCEPTED')
-        throw new HttpError(409, 'BAD_TRANSITION', `Only ACCEPTED swaps can be completed (this one is ${ex.status}).`);
-    } else {
-      if (ex.receiver_id !== req.user.id)
-        throw new HttpError(403, 'NOT_RECEIVER', 'Only the owner of the requested book can accept or reject.');
-      if (ex.status !== 'PENDING')
-        throw new HttpError(409, 'BAD_TRANSITION', `Only PENDING swaps can be ${next.toLowerCase()} (this one is ${ex.status}).`);
-    }
-
-    if (next === 'ACCEPTED') {
-      const ids = [ex.requested_listing_id, ex.offered_listing_id];
-      const l = await c.query('SELECT id, is_available FROM public.listing WHERE id = ANY($1::uuid[]) FOR UPDATE', [ids]);
-      if (l.rows.length !== 2 || l.rows.some((x) => !x.is_available))
-        throw new HttpError(409, 'NOT_AVAILABLE', 'One of the books is no longer available.');
-
-      await c.query('UPDATE public.listing SET is_available = FALSE WHERE id = ANY($1::uuid[])', [ids]);
-      // Other pending requests that involve these books can no longer happen.
-      await c.query(
-        `UPDATE public.exchange SET status = 'REJECTED'
-         WHERE status = 'PENDING' AND id <> $1
-           AND (requested_listing_id = ANY($2::uuid[]) OR offered_listing_id = ANY($2::uuid[]))`,
-        [id, ids]
-      );
-    }
-
-    await c.query('UPDATE public.exchange SET status = $2 WHERE id = $1', [id, next]);
-  });
-
-  const { rows } = await db.query(`${SELECT_EXCHANGE} WHERE e.id = $1`, [id]);
-  res.json({ exchange: rows[0] });
-});
+    if (!ex) throw notFound('Swap request not found');
+    if (ex.requester_id !== req.user.id) throw forbidden('Only the person who made the request can cancel it');
+    if (ex.status !== 'PENDING') throw conflict(`A ${ex.status} request cannot be cancelled`);
+    await query("DELETE FROM public.exchange WHERE id = $1 AND status = 'PENDING'", [req.params.id]);
+    res.status(204).end();
+  })
+);
 
 module.exports = router;

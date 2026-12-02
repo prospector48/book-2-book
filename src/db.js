@@ -3,13 +3,22 @@ const config = require('./config');
 
 const pool = new Pool({
   connectionString: config.databaseUrl,
-  ssl: config.dbSsl ? { rejectUnauthorized: false } : false,
+  ssl: config.databaseSsl ? { rejectUnauthorized: false } : false,
   max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
 });
-pool.on('error', (e) => console.error('Unexpected DB error:', e.message));
 
-// Run several queries atomically.
-async function tx(fn) {
+pool.on('error', (err) => {
+  // An idle client failed; log it but keep the process alive.
+  console.error('Unexpected database error:', err.message);
+});
+
+// Always use parameterized queries: query('... WHERE id = $1', [id])
+const query = (text, params) => pool.query(text, params);
+
+// Runs fn(client) inside a transaction; rolls back on any error.
+async function withTransaction(fn) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -17,14 +26,15 @@ async function tx(fn) {
     await client.query('COMMIT');
     return result;
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      /* ignore rollback failure */
+    }
     throw err;
   } finally {
     client.release();
   }
 }
 
-// The ONLY user columns the API may return. password_hash is never listed.
-const USER_COLS = 'id, full_name, email, role, phone, latitude, longitude, created_at';
-
-module.exports = { query: (t, p) => pool.query(t, p), tx, pool, USER_COLS };
+module.exports = { pool, query, withTransaction };

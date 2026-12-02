@@ -1,0 +1,4 @@
+{
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api" }],
+  "redirects": [{ "source": "/", "destination": "/search.html", "permanent": false }]
+}
